@@ -4,6 +4,8 @@
 //    The City's Historic Resources Survey rated it Orange: potentially significant to its
 //    surrounding community."
 
+import { RATINGS } from './ratings.js';
+
 // CHRS building types -> natural phrases for use mid-sentence
 const TYPE_PHRASES = {
   '2-3 Flat': 'two- or three-flat',
@@ -31,10 +33,6 @@ const TYPE_PHRASES = {
   Utility: 'utility building',
 };
 
-const CHRS_PHRASES = {
-  Red: 'potentially significant to Chicago, Illinois, or the nation',
-  Orange: 'potentially significant to its surrounding community',
-};
 
 const typePhrase = (type) => (type ? TYPE_PHRASES[type] ?? type.toLowerCase() : null);
 
@@ -68,8 +66,8 @@ export function summarize(b, styles = b.styles) {
   if (b.landmarkDate) sentences.push(`It was designated a Chicago Landmark in ${b.landmarkDate.slice(0, 4)}.`);
   if (b.nationalRegister === 'National Historic Landmark') sentences.push('It is a National Historic Landmark.');
   else if (b.nationalRegister) sentences.push('It is listed on the National Register of Historic Places.');
-  if (b.chrsColor && CHRS_PHRASES[b.chrsColor]) {
-    sentences.push(`The City's Historic Resources Survey rated it ${b.chrsColor}: ${CHRS_PHRASES[b.chrsColor]}.`);
+  if (RATINGS[b.chrsColor]) {
+    sentences.push(`The City's Historic Resources Survey rated it ${b.chrsColor}: ${RATINGS[b.chrsColor].meaning}.`);
   }
 
   return sentences.length ? sentences.join(' ') : null;
