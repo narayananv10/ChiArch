@@ -9,9 +9,9 @@
     "build": "vite build",
     "lint": "oxlint",
     "preview": "vite preview",
-    "data": "node scripts/fetchChrsDetails.mjs && node scripts/fetchLandmarkDetails.mjs && node scripts/fetchStyles.mjs && node scripts/buildBuildings.mjs",
-    "data:types": "node scripts/fetchChrsDetails.mjs --details && node scripts/buildBuildings.mjs",
-    "data:intersections": "node scripts/buildIntersections.mjs"
+    "data": "node scripts/fetchChrsDetails.mjs && node scripts/fetchLandmarkDetails.mjs && node scripts/fetchStyles.mjs && node scripts/locateSurveyBuildings.mjs && node scripts/buildBuildings.mjs",
+    "data:intersections": "node scripts/buildIntersections.mjs",
+    "data:details": "node scripts/fetchChrsDetails.mjs --details && node scripts/locateSurveyBuildings.mjs && node scripts/buildBuildings.mjs"
   },
   "dependencies": {
     "leaflet": "^1.9.4",

@@ -5,7 +5,7 @@
 //   - National Register of Historic Places (bqx3-yhry)
 // enriched with data/chrs-details.json (style, architect, type).
 
-import { normalizeFormNumber, chrsRowAddressKey, parseAddresses, streetKey } from '../../src/lib/address.js';
+import { normalizeFormNumber, chrsRowAddressKey, parseAddresses, streetKey, streetType, typesConflict } from '../../src/lib/address.js';
 
 export function haversine(lat1, lng1, lat2, lng2) {
   const k = Math.PI / 180;
@@ -14,6 +14,9 @@ export function haversine(lat1, lng1, lat2, lng2) {
   const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * k) * Math.cos(lat2 * k) * Math.sin(dLng / 2) ** 2;
   return 2 * 6371000 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
+
+/** Rough city bounds, to catch placeholder coordinates. */
+export const inChicago = (lat, lng) => lat > 41.6 && lat < 42.1 && lng > -87.95 && lng < -87.5;
 
 /** Outer-ring points of a (Multi)Polygon / Point. */
 function outerRing(geom) {
@@ -66,11 +69,20 @@ export function naturalName(s) {
   return `${parts[1]} ${parts[0]}`;
 }
 
+/** "W 18 St" -> "W 18th St" (numbered streets after a direction) */
+const ordinalStreets = (s) =>
+  s?.replace(/\b([NSEW]) (\d+) (?=\w)/g, (_, d, n) => {
+    const v = Number(n) % 100;
+    const suffix = v >= 11 && v <= 13 ? 'th' : { 1: 'st', 2: 'nd', 3: 'rd' }[v % 10] ?? 'th';
+    return `${d} ${n}${suffix} `;
+  });
+
 const looksLikeAddress = (s) => !s || s === 'null' || /^\d/.test(s.trim());
 
 const formatChrsAddress = (r) => {
+  if (!Number(r.bldg_f_add)) return r.addressdes?.trim() || null; // some rows only have the free-text address
   const range = r.bldg_t_add && r.bldg_t_add !== r.bldg_f_add ? `${r.bldg_f_add}-${r.bldg_t_add}` : r.bldg_f_add;
-  return titleCase([range, r.bldg_pre_d, r.bldg_st_name, r.bldg_st_type].filter(Boolean).join(' '));
+  return ordinalStreets(titleCase([range, r.bldg_pre_d, r.bldg_st_name, r.bldg_st_type].filter(Boolean).join(' ')));
 };
 
 const sameSide = (x, num) => x.lo % 2 !== x.hi % 2 || x.lo % 2 === num % 2;
@@ -81,7 +93,14 @@ const sameSide = (x, num) => x.lo % 2 !== x.hi % 2 || x.lo % 2 === num % 2;
  *   styles (CHRS style names), type, chrsColor, landmarkId, landmarkDate,
  *   nationalRegister ('NR' | 'NHL'), lat, lng
  */
-export function mergeBuildings({ chrsDetails, landmarks, chrs, nrhp }) {
+// CHRS color codes on the survey's detail pages
+const COLOR_NAMES = { RD: 'Red', OR: 'Orange', YL: 'Yellow', YG: 'Yellow-Green', GN: 'Green', PL: 'Purple', BL: 'Blue' };
+
+/** "(722-722) N ELIZABETH ST" -> "722 N Elizabeth St" */
+const formatSurveyAddress = (s) =>
+  s ? ordinalStreets(titleCase(s.replace(/^\((\d+)-(\d+)\)/, (_, lo, hi) => (lo === hi ? lo : `${lo}-${hi}`)).replace(/^(\d+)-\1\b/, '$1'))) : null;
+
+export function mergeBuildings({ chrsDetails, landmarks, chrs, nrhp, locations = {} }) {
   const record = (form) => {
     const rec = form && chrsDetails.records[form];
     if (!rec) return null;
@@ -96,7 +115,7 @@ export function mergeBuildings({ chrsDetails, landmarks, chrs, nrhp }) {
 
   const out = new Map();
   const byForm = new Map();
-  const stats = { landmarks: 0, chrs: 0, chrsMergedIntoLandmark: 0, chrsDuplicateFootprints: 0, nrMatched: 0, nrAdded: 0 };
+  const stats = { landmarks: 0, chrs: 0, chrsMergedIntoLandmark: 0, chrsDuplicateFootprints: 0, chrsUnlocated: 0, surveyExtra: 0, surveyExtraMerged: 0, surveyExtraUnlocated: 0, nrMatched: 0, nrAdded: 0 };
 
   // 1. Individual Landmarks
   for (const lm of landmarks) {
@@ -131,15 +150,23 @@ export function mergeBuildings({ chrsDetails, landmarks, chrs, nrhp }) {
   );
   for (const r of chrs) {
     if (r.demolished === 'Y') continue;
-    const lat = parseFloat(r.latitude);
-    const lng = parseFloat(r.longitude);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+    let lat = parseFloat(r.latitude);
+    let lng = parseFloat(r.longitude);
+    if (!inChicago(lat, lng)) {
+      const c = centroid(r.the_geom);
+      if (!c || !inChicago(c.lat, c.lng)) {
+        stats.chrsUnlocated++;
+        continue;
+      }
+      ({ lat, lng } = c);
+    }
 
     const fn = normalizeFormNumber(r.form_number);
     const addrKey = chrsRowAddressKey(r);
     const form = (fn && chrsDetails.records[fn] ? fn : null) ?? (addrKey && chrsDetails.byAddress[addrKey]) ?? fn;
     const num = Number(r.bldg_f_add);
     const street = streetKey(r.bldg_pre_d, r.bldg_st_name);
+    const type = streetType(r.bldg_st_type);
 
     // Same building? Landmarks absorb survey rows within 150 m; survey rows
     // sharing a form number (often a row of identical houses) stay separate
@@ -150,7 +177,7 @@ export function mergeBuildings({ chrsDetails, landmarks, chrs, nrhp }) {
     };
     const existingKey =
       near(form && byForm.get(form)) ||
-      near(num && landmarkAddrs.find((x) => x.street === street && x.lo <= num && num <= x.hi && sameSide(x, num))?.key);
+      near(num && landmarkAddrs.find((x) => x.street === street && !typesConflict(x.type, type) && x.lo <= num && num <= x.hi && sameSide(x, num))?.key);
     if (existingKey) {
       const existing = out.get(existingKey);
       if (existing.landmarkId) stats.chrsMergedIntoLandmark++;
@@ -160,7 +187,7 @@ export function mergeBuildings({ chrsDetails, landmarks, chrs, nrhp }) {
     }
 
     const survey = record(form);
-    const decade = r.decade && r.decade !== '0' ? `${r.decade}s` : null;
+    const decade = r.decade && r.decade !== '0' ? (/0$/.test(r.decade) ? `${r.decade}s` : r.decade) : null;
     const s = Number(r.startyear);
     const e = Number(r.endyear);
     const years = s > 0 ? (e > s ? `${s}-${e}` : String(s)) : null;
@@ -185,6 +212,76 @@ export function mergeBuildings({ chrsDetails, landmarks, chrs, nrhp }) {
     stats.chrs++;
   }
 
+  // 2b. Survey buildings not in the open Red & Orange dataset (Yellow, Green,
+  //     Purple, ...), placed on their building footprint by locateSurveyBuildings.mjs.
+  //     Some are open-dataset rows the form-number join missed: same street,
+  //     overlapping address range and side, and nearby, so they're merged.
+  const existingAddrs = new Map(); // street -> [{lo, hi, key}]
+  for (const b of out.values()) {
+    for (const a of parseAddresses(b.address)) {
+      const k = streetKey(a.dir, a.street);
+      if (!existingAddrs.has(k)) existingAddrs.set(k, []);
+      existingAddrs.get(k).push({ lo: a.lo, hi: a.hi, type: a.type, key: b.key });
+    }
+  }
+  const sameBuilding = (address, loc) => {
+    for (const a of parseAddresses(address)) {
+      for (const x of existingAddrs.get(streetKey(a.dir, a.street)) ?? []) {
+        if (typesConflict(x.type, a.type) || x.lo > a.hi || a.lo > x.hi || !(sameSide(x, a.lo) || sameSide(a, x.lo))) continue;
+        const b = out.get(x.key);
+        if (haversine(b.lat, b.lng, loc[0], loc[1]) < (b.landmarkId ? 150 : 40)) return b;
+      }
+    }
+    return null;
+  };
+
+  for (const form of chrsDetails.extra ?? []) {
+    const raw = chrsDetails.records[form] ?? [];
+    const color = COLOR_NAMES[raw[5]] ?? null;
+    const existingKey = byForm.get(form);
+    if (existingKey) {
+      out.get(existingKey).chrsColor ??= color;
+      continue;
+    }
+    const loc = locations[form];
+    if (!loc) {
+      stats.surveyExtraUnlocated++;
+      continue;
+    }
+    const survey = record(form);
+    const same = sameBuilding(formatSurveyAddress(raw[6]), loc);
+    if (same) {
+      same.chrsColor ??= color;
+      if (!same.styles.length) same.styles = survey?.styles ?? [];
+      same.architect ??= survey?.architect ? naturalName(titleCase(survey.architect)) : null;
+      same.type ??= survey?.type ? titleCase(survey.type) : null;
+      same.yearBuilt ??= raw[7] || null;
+      if (!same.landmarkId) same.name ??= survey?.historicName ? titleCase(survey.historicName) : null;
+      byForm.set(form, same.key);
+      stats.surveyExtraMerged++;
+      continue;
+    }
+    const b = {
+      key: `C:${form}`,
+      name: survey?.historicName ? titleCase(survey.historicName) : null,
+      historicName: null,
+      address: formatSurveyAddress(raw[6]),
+      yearBuilt: raw[7] || null,
+      architect: survey?.architect ? naturalName(titleCase(survey.architect)) : null,
+      styles: survey?.styles ?? [],
+      type: survey?.type ? titleCase(survey.type) : null,
+      chrsColor: color,
+      landmarkId: null,
+      landmarkDate: null,
+      nationalRegister: null,
+      lat: loc[0],
+      lng: loc[1],
+    };
+    out.set(b.key, b);
+    byForm.set(form, b.key);
+    stats.surveyExtra++;
+  }
+
   // 3. National Register: tag matching buildings, add the rest, collect districts
   const all = [...out.values()];
   const addrIndex = new Map(); // street -> [{lo, hi, b}]
@@ -192,7 +289,7 @@ export function mergeBuildings({ chrsDetails, landmarks, chrs, nrhp }) {
     for (const a of parseAddresses(b.address)) {
       const k = streetKey(a.dir, a.street);
       if (!addrIndex.has(k)) addrIndex.set(k, []);
-      addrIndex.get(k).push({ lo: a.lo, hi: a.hi, b });
+      addrIndex.get(k).push({ lo: a.lo, hi: a.hi, type: a.type, b });
     }
   }
   const districts = [];
@@ -206,16 +303,31 @@ export function mergeBuildings({ chrsDetails, landmarks, chrs, nrhp }) {
     const c = centroid(nr.the_geom);
     let match = null;
     for (const a of parseAddresses(nr.address)) {
-      match ??= (addrIndex.get(streetKey(a.dir, a.street)) ?? []).find((x) => x.lo <= a.hi && a.lo <= x.hi)?.b;
+      match ??= (addrIndex.get(streetKey(a.dir, a.street)) ?? []).find((x) => !typesConflict(x.type, a.type) && x.lo <= a.hi && a.lo <= x.hi && (sameSide(x, a.lo) || sameSide(a, x.lo)))?.b;
     }
     if (!match && c) {
+      // Nearest building, unless its house number shows it's the one next door.
+      // Under 8 m, or with a shared name, it's one building with several numbers.
+      const nrAddrs = parseAddresses(nr.address);
+      const sharesName = (b) => {
+        const word = b.name?.split(/\s+/)[0] ?? '';
+        return word.length >= 5 && nr.name?.toLowerCase().includes(word.toLowerCase());
+      };
+      const nextDoor = (b, d) =>
+        !b.landmarkId &&
+        d >= 8 &&
+        !sharesName(b) &&
+        parseAddresses(b.address).some((x) =>
+          nrAddrs.some((a) => streetKey(a.dir, a.street) === streetKey(x.dir, x.street) && !typesConflict(a.type, x.type))
+        );
       match = all
         .map((b) => ({ b, d: haversine(c.lat, c.lng, b.lat, b.lng) }))
-        .filter((x) => x.d < 20)
+        .filter((x) => x.d < 20 && !nextDoor(x.b, x.d))
         .sort((x, y) => x.d - y.d)[0]?.b;
     }
     if (match) {
       if (match.nationalRegister !== 'NHL') match.nationalRegister = code;
+      if (!match.name && !looksLikeAddress(nr.name)) match.name = nr.name.replace(/\s+/g, ' ').trim();
       stats.nrMatched++;
     } else if (c) {
       out.set(`N:${nr.objectid ?? nr.name}`, {

@@ -124,7 +124,9 @@ export function parseDetail(html) {
     return (m && decode(m[1])) || null;
   };
   // (The page also has "Constructed: Started in", but the City leaves it blank.)
-  return { type: field('Type'), majorTenant: field('Major Tenant') };
+  // "Color Code: Possesses potentially significant ... features(OR)" -> "OR"
+  const color = field('Color Code')?.match(/\((RD|OR|YL|YG|GN|PL|BL)\)\s*$/)?.[1] ?? null;
+  return { type: field('Type'), majorTenant: field('Major Tenant'), color };
 }
 
 async function fetchDetail(pin, formNumber) {
@@ -219,11 +221,18 @@ async function main() {
   }
   console.log(`  ${Object.keys(landmarks).length}/${landmarksData.length} landmarks linked`);
 
-  // 5. Optional: building type from each detail page
+  // Survey buildings that aren't in the open (Red & Orange) dataset: Yellow,
+  // Green, Purple etc. They need their color from the detail page and a
+  // location from scripts/locateSurveyBuildings.mjs.
+  const extra = new Set([...survey.keys()].filter((fn) => !used.has(fn)));
+  console.log(`${extra.size} survey buildings are not in the open dataset`);
+
+  // 5. Optional: building type (and color, for buildings not in the open data) from each detail page
   if (WITH_DETAILS) {
     fs.mkdirSync(path.dirname(DETAIL_CACHE), { recursive: true });
     const cache = fs.existsSync(DETAIL_CACHE) ? JSON.parse(fs.readFileSync(DETAIL_CACHE, 'utf8')) : {};
-    const todo = [...used].filter((fn) => survey.get(fn)?.pin && !(fn in cache));
+    const needs = (fn) => !(fn in cache) || (extra.has(fn) && !('color' in cache[fn]));
+    const todo = [...used, ...extra].filter((fn) => survey.get(fn)?.pin && needs(fn));
     console.log(`Fetching details for ${todo.length} buildings (${Object.keys(cache).length} cached)...`);
     let n = 0;
     for (const fn of todo) {
@@ -235,8 +244,8 @@ async function main() {
         continue;
       }
       // Safety check: if parsing breaks, stop early instead of crawling everything for nothing
-      if (++n === 50 && !todo.slice(0, 50).some((f) => cache[f]?.type)) {
-        throw new Error('First 50 detail pages had no building type: the page layout may have changed');
+      if (++n === 50 && !todo.slice(0, 50).some((f) => cache[f]?.type || cache[f]?.color)) {
+        throw new Error('First 50 detail pages had no type or color: the page layout may have changed');
       }
       if (n % 100 === 0) {
         fs.writeFileSync(DETAIL_CACHE, JSON.stringify(cache));
@@ -244,25 +253,40 @@ async function main() {
       }
     }
     fs.writeFileSync(DETAIL_CACHE, JSON.stringify(cache));
-    for (const fn of used) Object.assign(survey.get(fn), cache[fn] ?? {});
-  } else if (fs.existsSync(DETAIL_CACHE)) {
-    // Reuse details from an earlier --details run
-    const cache = JSON.parse(fs.readFileSync(DETAIL_CACHE, 'utf8'));
-    for (const fn of used) Object.assign(survey.get(fn), cache[fn] ?? {});
+  }
+
+  // Details come from the local cache, else from the committed output file: the
+  // cache isn't in git, so a fresh clone must not blank out types and ratings.
+  const details = fs.existsSync(DETAIL_CACHE) ? JSON.parse(fs.readFileSync(DETAIL_CACHE, 'utf8')) : {};
+  const previous = fs.existsSync(OUT) ? JSON.parse(fs.readFileSync(OUT, 'utf8')) : null;
+  for (const fn of [...used, ...extra]) {
+    const [, , , typeIdx, majorTenant, color] = previous?.records[fn] ?? [];
+    const d = details[fn] ?? {};
+    Object.assign(survey.get(fn), {
+      type: d.type ?? previous?.types[typeIdx] ?? null,
+      majorTenant: d.majorTenant ?? majorTenant ?? null,
+      color: d.color ?? color ?? null,
+    });
   }
 
   // 6. Compact output: shared lookup tables + one short array per building.
-  // record = [styleIdx[], architect, historicName, typeIdx, majorTenant]
+  // record = [styleIdx[], architect, historicName, typeIdx, majorTenant, color, address, decade]
+  // (color/address/decade only for `extra` buildings; open-data rows carry their own)
   const usedEntries = [...used].sort().map((fn) => survey.get(fn));
-  const types = [...new Set(usedEntries.map((e) => e.type).filter(Boolean))].sort();
+  const extraEntries = [...extra].sort().map((fn) => survey.get(fn));
+  const types = [...new Set([...usedEntries, ...extraEntries].map((e) => e.type).filter(Boolean))].sort();
   const records = {};
-  for (const e of usedEntries) {
+  for (const e of [...usedEntries, ...extraEntries]) {
+    const isExtra = extra.has(e.formNumber);
     const rec = [
       e.styles.map((s) => styles.indexOf(s)),
       e.architect || null,
       e.name || null,
       e.type ? types.indexOf(e.type) : null,
       e.majorTenant || null,
+      isExtra ? e.color || null : null,
+      isExtra ? e.address || null : null,
+      isExtra ? e.decade || null : null,
     ];
     while (rec.length && (rec.at(-1) === null || (Array.isArray(rec.at(-1)) && !rec.at(-1).length))) rec.pop();
     if (rec.length) records[e.formNumber] = rec;
@@ -271,12 +295,13 @@ async function main() {
   const out = {
     source: `${BASE}/home.htm`,
     generated: new Date().toISOString().slice(0, 10),
-    fields: ['styles', 'architect', 'historicName', 'type', 'majorTenant'],
+    fields: ['styles', 'architect', 'historicName', 'type', 'majorTenant', 'color', 'address', 'decade'],
     styles,
     types,
     records,
     byAddress,
     landmarks,
+    extra: [...extra].sort(),
   };
   fs.mkdirSync(path.dirname(OUT), { recursive: true });
   fs.writeFileSync(OUT, JSON.stringify(out));
@@ -284,6 +309,9 @@ async function main() {
   const count = (pred) => usedEntries.filter(pred).length;
   console.log(`\nSaved ${Object.keys(records).length} records to ${OUT}`);
   console.log(`  with style: ${count((e) => e.styles.length)}, with architect: ${count((e) => e.architect)}, with type: ${count((e) => e.type)}`);
+  const colors = {};
+  for (const e of extraEntries) colors[e.color ?? 'unknown'] = (colors[e.color ?? 'unknown'] ?? 0) + 1;
+  console.log(`  not in open data: ${extraEntries.length}, by color:`, colors);
   console.log(`  file size: ${(fs.statSync(OUT).size / 1024).toFixed(0)} KB`);
 }
 
