@@ -8,7 +8,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { mergeBuildings } from './lib/merge.mjs';
+import { inChicago, mergeBuildings } from './lib/merge.mjs';
 
 const SOCRATA = 'https://data.cityofchicago.org/resource';
 const CHRS_DETAILS = path.join(process.cwd(), 'data/chrs-details.json');
@@ -17,9 +17,10 @@ const OUT = path.join(process.cwd(), 'public/data/buildings.json');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Socrata intermittently answers HTTP 200 with {"message":"Service unavailable"}
-async function fetchAll(dataset, select, attempts = 8) {
+async function fetchAll(dataset, select, where = null, attempts = 8) {
   const url = new URL(`${SOCRATA}/${dataset}.json`);
   url.searchParams.set('$select', select);
+  if (where) url.searchParams.set('$where', where);
   url.searchParams.set('$limit', '50000');
   for (let i = 1; i <= attempts; i++) {
     try {
@@ -44,12 +45,25 @@ async function main() {
   const landmarks = await fetchAll('uct4-hrvh', 'id,name,address,date_built,architect,landmark,the_geom');
   const chrs = await fetchAll(
     '2u8t-236p',
-    'objectid,form_number,landmarkna,decade,startyear,endyear,color,demolished,bldg_f_add,bldg_t_add,bldg_pre_d,bldg_st_name,bldg_st_type,latitude,longitude'
+    'objectid,form_number,landmarkna,decade,startyear,endyear,color,demolished,bldg_f_add,bldg_t_add,bldg_pre_d,bldg_st_name,bldg_st_type,addressdes,latitude,longitude'
   );
+  // A few rows have placeholder coordinates (in Missouri) but a correct outline
+  const misplaced = chrs.filter((r) => !inChicago(Number(r.latitude), Number(r.longitude)));
+  if (misplaced.length) {
+    const ids = misplaced.map((r) => `'${r.objectid}'`).join(',');
+    const outlines = await fetchAll('2u8t-236p', 'objectid,the_geom', `objectid in (${ids})`);
+    const byId = new Map(outlines.map((r) => [r.objectid, r.the_geom]));
+    for (const r of misplaced) r.the_geom = byId.get(r.objectid);
+    console.log(`  ${misplaced.length} CHRS rows placed by outline instead of coordinates`);
+  }
   const nrhp = await fetchAll('bqx3-yhry', 'objectid,name,address,nhl_nr,individual,the_geom');
   console.log(`  ${landmarks.length} landmarks, ${chrs.length} CHRS rows, ${nrhp.length} National Register entries`);
 
-  const { buildings, districts, stats } = mergeBuildings({ chrsDetails, landmarks, chrs, nrhp });
+  // Locations for survey buildings outside the open Red & Orange dataset (optional)
+  const LOCATIONS = path.join(process.cwd(), 'data/chrs-locations.json');
+  const locations = fs.existsSync(LOCATIONS) ? JSON.parse(fs.readFileSync(LOCATIONS, 'utf8')).locations : {};
+
+  const { buildings, districts, stats } = mergeBuildings({ chrsDetails, landmarks, chrs, nrhp, locations });
   console.log('Merge:', stats);
 
   // Compact output: short keys, nulls dropped, styles/types as indexes
@@ -86,6 +100,7 @@ async function main() {
         'https://data.cityofchicago.org/d/2u8t-236p',
         'https://data.cityofchicago.org/d/bqx3-yhry',
         chrsDetails.source,
+        'https://data.cityofchicago.org/d/syp8-uezg',
       ],
       styles,
       types,

@@ -1,22 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
-import { MapContainer, TileLayer, Marker, Popup, CircleMarker, useMap } from 'react-leaflet';
-import L from 'leaflet';
-import 'leaflet/dist/leaflet.css';
-import markerIcon from 'leaflet/dist/images/marker-icon.png';
-import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png';
-import markerShadow from 'leaflet/dist/images/marker-shadow.png';
+import { useEffect, useMemo, useState } from 'react';
 import './App.css';
-import { getNearby, getLandmarkDetails, displayName, preload, RADIUS_M } from './lib/buildings.js';
-import { summarize } from './lib/summary.js';
+import { getNearby, preload } from './lib/buildings.js';
+import { isNotable } from './lib/ratings.js';
+import SearchBar from './components/SearchBar.jsx';
+import ResultsMap from './components/ResultsMap.jsx';
+import BuildingList from './components/BuildingList.jsx';
 
-// Bundle Leaflet's marker images instead of hotlinking a different version from a CDN
-delete L.Icon.Default.prototype._getIconUrl;
-L.Icon.Default.mergeOptions({ iconUrl: markerIcon, iconRetinaUrl: markerIcon2x, shadowUrl: markerShadow });
-
-const formatDate = (iso) =>
-  iso ? new Date(iso).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' }) : null;
-
-const formatDistance = (m) => (m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toFixed(1)} km`);
+const EXAMPLES = ['Michigan & Van Buren', 'Milwaukee & Damen', 'Broadway & Lawrence', 'Clark & Division'];
 
 async function geocode(q) {
   const res = await fetch('/api/geocode', {
@@ -31,54 +21,50 @@ async function geocode(q) {
   throw new Error('Location search is unavailable right now.');
 }
 
-function Recenter({ center }) {
-  const map = useMap();
-  useEffect(() => {
-    map.setView([center.lat, center.lng], Math.max(map.getZoom(), 16));
-  }, [center, map]);
-  return null;
+function getPosition() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) {
+      reject(new Error('Location is not supported by this browser.'));
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      ({ coords }) => resolve({ lat: coords.latitude, lng: coords.longitude }),
+      (err) =>
+        reject(
+          new Error(
+            err.code === err.PERMISSION_DENIED
+              ? 'Location permission was denied. Enable it in your browser settings, or type cross streets instead.'
+              : `Couldn't get your location (${err.message}).`
+          )
+        ),
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 }
+    );
+  });
 }
 
-function App() {
-  const [location, setLocation] = useState('');
+export default function App() {
+  const [query, setQuery] = useState('');
   const [center, setCenter] = useState(null);
-  const [buildings, setBuildings] = useState([]);
-  const [districts, setDistricts] = useState([]);
-  const [dataDate, setDataDate] = useState(null);
+  const [results, setResults] = useState(null); // { buildings, districts, generated }
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
-  const [selected, setSelected] = useState(null);
-  const [details, setDetails] = useState(null); // official landmark details
-
-  const selectionId = useRef(0); // ignore responses for buildings no longer selected
+  const [selection, setSelection] = useState(null); // { key, source: 'list' | 'map' }
+  const [notableOnly, setNotableOnly] = useState(false);
 
   useEffect(preload, []);
 
-  const showNear = async (coords) => {
-    setCenter(coords);
-    const result = await getNearby(coords.lat, coords.lng);
-    setBuildings(result.buildings);
-    setDistricts(result.districts);
-    setDataDate(result.generated);
-    if (result.buildings.length) select(result.buildings[0]);
-  };
+  const buildings = useMemo(() => results?.buildings ?? [], [results]);
+  const notableCount = useMemo(() => buildings.filter(isNotable).length, [buildings]);
+  const shown = notableOnly ? buildings.filter(isNotable) : buildings;
 
-  const resetResults = () => {
-    setError(null);
-    setBuildings([]);
-    setDistricts([]);
-    setSelected(null);
-    setDetails(null);
-  };
-
-  const handleSearch = async (e) => {
-    e?.preventDefault();
-    const q = location.trim();
-    if (!q) return;
+  const run = async (locate) => {
     setLoading(true);
-    resetResults();
+    setError(null);
+    setSelection(null);
     try {
-      await showNear(await geocode(q));
+      const coords = await locate();
+      setCenter(coords);
+      setResults(await getNearby(coords.lat, coords.lng));
     } catch (err) {
       setError(err.message);
     } finally {
@@ -86,263 +72,91 @@ function App() {
     }
   };
 
-  const handleUseLocation = () => {
-    if (!navigator.geolocation) {
-      setError('Location is not supported by this browser.');
-      return;
-    }
-    setLoading(true);
-    resetResults();
-    navigator.geolocation.getCurrentPosition(
-      async ({ coords }) => {
-        try {
-          await showNear({ lat: coords.latitude, lng: coords.longitude });
-        } catch (err) {
-          setError(err.message);
-        } finally {
-          setLoading(false);
-        }
-      },
-      (err) => {
-        setError(
-          err.code === err.PERMISSION_DENIED
-            ? 'Location permission was denied. Enable it in your browser settings, or type cross streets instead.'
-            : `Couldn't get your location (${err.message}).`
-        );
-        setLoading(false);
-      },
-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 }
-    );
+  const search = (q = query) => {
+    const text = q.trim();
+    if (text) run(() => geocode(text));
   };
 
-  const select = async (building) => {
-    const id = ++selectionId.current;
-    setSelected(building);
-    if (!building.landmarkId) return;
-    // Chicago Landmarks: load the official description, photo and links
-    try {
-      const official = await getLandmarkDetails(building.landmarkId);
-      if (id === selectionId.current) setDetails(official);
-    } catch {
-      /* the summary from City records still shows */
-    }
-  };
+  // Tap a card (or marker) to open it; tap the open card again to close it
+  const toggle = (key, source) => setSelection((cur) => (cur?.key === key && source === 'list' ? null : { key, source }));
 
-  const yearText = details?.yearBuilt || selected?.yearBuilt;
-  // Survey style first; otherwise the style the City's landmark page links to
-  const styles = selected?.styles.length ? selected.styles : details?.styles ?? [];
-  const summary = selected ? summarize(selected, styles) : null;
+  const selectFromMap = (key, source) => {
+    if (notableOnly && !shown.some((b) => b.key === key)) setNotableOnly(false);
+    toggle(key, source);
+  };
 
   return (
     <div className="app">
-      <header className="app-header">
-        <h1>Chicago Architecture Explorer</h1>
-        <p>Find historic buildings and landmarks near you</p>
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-mark" aria-hidden="true">
+            ✶
+          </span>
+          <div>
+            <h1>Chicago Architecture Explorer</h1>
+            <p>Historic buildings around you, from City of Chicago records</p>
+          </div>
+        </div>
       </header>
 
-      <div className="search-container">
-        <form className="search-inputs" onSubmit={handleSearch}>
-          <input
-            type="text"
-            value={location}
-            onChange={(e) => setLocation(e.target.value)}
-            placeholder="Cross streets, e.g. Milwaukee & Damen"
-            disabled={loading}
-            enterKeyHint="search"
-          />
-          <button type="submit" disabled={loading || !location.trim()}>
-            {loading ? 'Searching...' : 'Search'}
-          </button>
-          <button type="button" onClick={handleUseLocation} disabled={loading}>
-            📍 Use My Location
-          </button>
-        </form>
-        {error && (
-          <div className="error" role="alert">
-            {error}
-          </div>
-        )}
-      </div>
-
-      {center && (
-        <div className="results-container">
-          <div className="map-container">
-            <MapContainer center={[center.lat, center.lng]} zoom={16} style={{ height: '400px', width: '100%' }}>
-              <Recenter center={center} />
-              <TileLayer
-                url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-                attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-              />
-              <CircleMarker center={[center.lat, center.lng]} radius={8} pathOptions={{ color: '#fff', weight: 3, fillColor: '#1a73e8', fillOpacity: 1 }}>
-                <Popup>You are here</Popup>
-              </CircleMarker>
-              {buildings.map((b) => (
-                <Marker key={b.key} position={[b.lat, b.lng]} eventHandlers={{ click: () => select(b) }}>
-                  <Popup>
-                    <strong>{displayName(b)}</strong>
-                    <br />
-                    {b.yearBuilt}
-                  </Popup>
-                </Marker>
-              ))}
-            </MapContainer>
-          </div>
-
-          <div className="buildings-list">
-            <h3>
-              Nearby Buildings ({buildings.length}) <small>within {RADIUS_M} m</small>
-            </h3>
-            {districts.length > 0 && (
-              <p className="districts">
-                <strong>Historic districts nearby:</strong> {districts.map((d) => d.name).join(', ')}
-              </p>
-            )}
-            {buildings.length === 0 ? (
-              <p>No historic buildings found within {RADIUS_M} m.</p>
-            ) : (
-              <ul>
-                {buildings.map((b) => (
-                  <li key={b.key} className={selected?.key === b.key ? 'selected' : ''} onClick={() => select(b)}>
-                    <strong>{displayName(b)}</strong>
-                    <br />
-                    <small>
-                      {[b.name ? b.address : null, b.yearBuilt, b.styles[0]?.name].filter(Boolean).join(' · ')}
-                    </small>
-                    <br />
-                    <small>{formatDistance(b.distance)} away</small>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-
-          {selected && (
-            <div className="building-detail">
-              <h3>{displayName(selected)}</h3>
-              {selected.historicName && selected.historicName !== selected.name && (
-                <p className="historic-name">Historically: {selected.historicName}</p>
-              )}
-
-              {details?.photo && (
-                <figure className="building-photo">
-                  <img src={details.photo} alt={details.photoAlt || displayName(selected)} loading="lazy" />
-                  <figcaption>Photo: Commission on Chicago Landmarks</figcaption>
-                </figure>
-              )}
-
-              <div className="about-section">
-                <h4>About this building</h4>
-                {details?.description ? (
-                  <>
-                    <p>{details.description}</p>
-                    <p className="source">
-                      Official description from the Commission on Chicago Landmarks.{' '}
-                      <a href={details.url} target="_blank" rel="noopener noreferrer">
-                        View on the City&apos;s Landmarks site →
-                      </a>
-                    </p>
-                    {details.moreLinks?.length > 0 && (
-                      <div className="more-info">
-                        <strong>More information</strong>
-                        <ul>
-                          {details.moreLinks.map((l) => (
-                            <li key={l.url}>
-                              <a href={l.url} target="_blank" rel="noopener noreferrer">
-                                {l.label}
-                              </a>
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-                  </>
-                ) : summary ? (
-                  <>
-                    <p>{summary}</p>
-                    <p className="source">Summary of City of Chicago records.</p>
-                  </>
-                ) : (
-                  <p className="muted">No description available.</p>
-                )}
-              </div>
-
-              <div className="facts-section">
-                <h4>Verified facts</h4>
-                <ul>
-                  {selected.address && (
-                    <li>
-                      <strong>Address:</strong> {selected.address}
-                    </li>
-                  )}
-                  <li>
-                    <strong>Year built:</strong> {yearText || 'Not recorded'}
-                  </li>
-                  <li>
-                    <strong>Architect:</strong> {selected.architect || 'Not recorded'}
-                  </li>
-                  <li>
-                    <strong>Style:</strong> {styles.map((s) => s.name).join(', ') || 'Not recorded'}
-                  </li>
-                  {selected.type && (
-                    <li>
-                      <strong>Building type:</strong> {selected.type}
-                    </li>
-                  )}
-                  {selected.landmarkDate && (
-                    <li>
-                      <strong>Chicago Landmark since:</strong> {formatDate(selected.landmarkDate)}
-                    </li>
-                  )}
-                  {selected.nationalRegister && (
-                    <li>
-                      <strong>National:</strong> {selected.nationalRegister}
-                    </li>
-                  )}
-                  {selected.chrsMeaning && (
-                    <li>
-                      <strong>Historic Resources Survey:</strong> {selected.chrsMeaning}
-                    </li>
-                  )}
-                </ul>
-              </div>
-
-              {styles
-                .filter((s) => s.guide)
-                .map((s) => (
-                  <div className="style-section" key={s.name}>
-                    <h4>About the {s.name} style</h4>
-                    {s.guide.summary && <p>{s.guide.summary}</p>}
-                    {s.guide.characteristics?.length > 0 && (
-                      <>
-                        <p>
-                          <strong>Common characteristics:</strong>
-                        </p>
-                        <ul>
-                          {s.guide.characteristics.map((c) => (
-                            <li key={c}>{c}</li>
-                          ))}
-                        </ul>
-                      </>
-                    )}
-                    <p className="source">
-                      From the City&apos;s{' '}
-                      <a href={s.guide.url} target="_blank" rel="noopener noreferrer">
-                        Architectural Style Guide
-                      </a>
-                    </p>
-                  </div>
-                ))}
+      <main className="layout">
+        <div className="area-search">
+          <SearchBar value={query} onChange={setQuery} onSubmit={() => search()} onLocate={() => run(getPosition)} loading={loading} />
+          {error && (
+            <div className="alert" role="alert">
+              {error}
             </div>
           )}
         </div>
-      )}
 
-      <footer className="app-footer">
-        Data: City of Chicago (Landmarks, Historic Resources Survey, National Register listings)
-        {dataDate && `, updated ${dataDate}`}. Map © OpenStreetMap contributors.
+        <div className="area-map">
+          <ResultsMap center={center} buildings={shown} selectedKey={selection?.key} onSelect={selectFromMap} />
+        </div>
+
+        <div className="area-list">
+          {results ? (
+            <BuildingList
+              buildings={buildings}
+              shown={shown}
+              notableCount={notableCount}
+              notableOnly={notableOnly}
+              onFilter={setNotableOnly}
+              districts={results.districts}
+              selection={selection}
+              onToggle={toggle}
+            />
+          ) : (
+            <section className="intro">
+              <h2>Walking around Chicago?</h2>
+              <p>
+                Tap <strong>Use my location</strong> or enter the nearest cross streets to see every historic building within a few
+                blocks: when it was built, who designed it, and its architectural style.
+              </p>
+              <p className="intro-label">Try one:</p>
+              <div className="chips">
+                {EXAMPLES.map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    className="chip"
+                    onClick={() => {
+                      setQuery(q);
+                      search(q);
+                    }}
+                  >
+                    {q}
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
+      </main>
+
+      <footer className="footer">
+        Data: City of Chicago (Landmarks, Historic Resources Survey, National Register listings, Building Footprints)
+        {results?.generated && `, prepared ${results.generated}`}. Map data © OpenStreetMap contributors.
       </footer>
     </div>
   );
 }
-
-export default App;
