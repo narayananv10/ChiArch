@@ -8,7 +8,7 @@ An honest snapshot of where the Chicago Architecture Explorer stands. Update it 
 
 A phone-friendly companion for walking around Chicago: when you see an interesting building, tap "Use my location" (or enter cross streets) and get every historic building nearby with **when it was built, who designed it, its architectural style**, and some context.
 
-## Working (on the `data-enrichment` branch)
+## Working (on `master`)
 
 **Finding where you are**
 - Cross-street geocoding from a prebuilt index of City street center lines: instant, free, and handles diagonal streets (e.g. Milwaukee & Damen)
